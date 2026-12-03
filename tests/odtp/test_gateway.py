@@ -254,6 +254,52 @@ def test_a_new_call_never_overtakes_the_previous_ones_terminator():
     assert calls[term_666 + 1 :] == [(777, 2, 1)] * 3 + [(777, 1, 0), (777, 2, 2)]
 
 
+def _rate_ok(sent):
+    """hbp_forward.PacketControl on every stream: past 18 packets, packets / (now - RX_START) <= 25."""
+    streams = {}
+    for f, t in zip(sent, sent.times):
+        streams.setdefault(parse_dmrd_header(f).stream_id, []).append(t)
+    return all(n <= 18 or t <= ts[0] or n / (t - ts[0]) <= 25 for ts in streams.values() for n, t in enumerate(ts[1:], 2))
+
+
+def test_a_new_call_while_a_resumed_backlog_drains_is_paced_too():
+    """PTT again before the backlog is out: the new call waits behind it and must not leave in one burst."""
+    stack, term = _up()
+    term.send(odtp.VOICE_HEADER, odtp.voice_header(666, TERMINAL_ID, False))
+    term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+    stack.advance(3.5)
+    sent = _timed(stack)
+    for _ in range(44):
+        term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+    term.send(odtp.VOICE_TERMINATOR)
+    stack.advance(0.5)
+    term.send(odtp.VOICE_HEADER, odtp.voice_header(777, TERMINAL_ID, False))
+    for _ in range(50):  # talking in real time
+        term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+        stack.advance(0.06)
+    term.send(odtp.VOICE_TERMINATOR)
+    stack.advance(5.0)
+    calls = [(int.from_bytes(h.dst_id, "big"), h.frame_type, h.dtype_vseq) for h in map(parse_dmrd_header, sent)]
+    assert len(calls) == (3 + 44 + 1) + (3 + 50 + 1), "nothing lost"
+    assert calls.index((777, 2, 1)) == 48 and calls[-1] == (777, 2, 2), "in order"
+    assert _rate_ok(sent)
+
+
+def test_a_new_call_after_the_backlog_is_out_goes_straight_through():
+    stack, term = _up()
+    term.send(odtp.VOICE_HEADER, odtp.voice_header(666, TERMINAL_ID, False))
+    term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+    stack.advance(3.5)
+    for _ in range(10):
+        term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+    term.send(odtp.VOICE_TERMINATOR)
+    stack.advance(2.0)  # 14 packets at 45 ms: all out
+    n = len(stack.net.dmrd)
+    term.send(odtp.VOICE_HEADER, odtp.voice_header(777, TERMINAL_ID, False))
+    term.send(odtp.DMR_AUDIO_FRAME, os.urandom(27))
+    assert len(stack.net.dmrd) == n + 4, "not paced: the queue was empty"
+
+
 def test_the_apps_terminator_closes_the_resume_window():
     stack, term = _up()
     term.send(odtp.VOICE_HEADER, odtp.voice_header(666, TERMINAL_ID, False))
